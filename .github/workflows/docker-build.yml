@@ -6,6 +6,13 @@
 # attached as an OCI artifact (oras attach) and the build-index pushed as a
 # tagged OCI artifact under the `builds` project for downstream deploys.
 #
+# Opt-in second push to ECR for apps that deploy to EKS (PE-963): with
+# ecr_push: true each target is copied Harbor -> ECR by digest after the Harbor
+# push and before the build index, so the index never names a build that is
+# missing from ECR; a failed copy fails the build. Auth is the job's GitHub OIDC
+# token exchanged for the ECR push role - the calling job needs
+# `permissions: id-token: write` (and contents: read); no AWS key.
+#
 # Artifactory push retired (Phase 5, DEVENV-9681) and the server decommissioned
 # (DEVENV-9847, 2026-09-11); the legacy registry_* inputs and ARTIFACTORY_TOKEN
 # secret were removed under DEVENV-9849 (no caller used them).
@@ -60,6 +67,19 @@ on:
         description: 'Harbor robot account name (e.g. robot$github-builder)'
         type: string
         default: ''
+      # ----- ECR (opt-in second push, for apps that deploy to EKS - PE-963) -----
+      ecr_push:
+        description: 'Also push every target to ECR (needs permissions: id-token: write on the calling job). The ECR repository must be registered in aws-config layers/ecr/main.tf.'
+        type: boolean
+        default: false
+      ecr_registry:
+        description: 'ECR registry host (the Auckland registry the EKS clusters pull from)'
+        type: string
+        default: 523538245009.dkr.ecr.ap-southeast-6.amazonaws.com
+      ecr_role_arn:
+        description: 'Role assumed with the job OIDC token; trusts repo:manaakiwhenua/*'
+        type: string
+        default: arn:aws:iam::523538245009:role/mwlr-ecr-push
     secrets:
       BAKE_SECRETS:
         required: false
@@ -254,6 +274,32 @@ jobs:
           username: ${{ inputs.harbor_username }}
           password: ${{ secrets.HARBOR_TOKEN }}
 
+      # ----- ECR (opt-in): OIDC -> push role -> registry login, before the build
+      # so a broken opt-in fails here, not after a long bake.
+      - name: ECR region
+        id: ecr-vars
+        if: inputs.push && inputs.ecr_push
+        env:
+          ECR_REGISTRY: ${{ inputs.ecr_registry }}
+        run: |
+          if [[ "$ECR_REGISTRY" =~ \.dkr\.ecr\.([a-z0-9-]+)\.amazonaws\.com$ ]]; then
+            echo "region=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          else
+            echo "ecr_registry '$ECR_REGISTRY' is not an ECR registry host" >&2; exit 1
+          fi
+
+      - name: Assume the ECR push role (OIDC)
+        if: inputs.push && inputs.ecr_push
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.ecr_role_arn }}
+          role-session-name: github-${{ github.event.repository.name }}-${{ github.run_number }}
+          aws-region: ${{ steps.ecr-vars.outputs.region }}
+
+      - name: Login to ECR
+        if: inputs.push && inputs.ecr_push
+        uses: aws-actions/amazon-ecr-login@v2
+
       - name: Build and push
         id: bake
         uses: docker/bake-action@v5
@@ -340,6 +386,8 @@ jobs:
           IMAGE_NAME: ${{ steps.vars.outputs.image_name }}
           BUILD_ID: ${{ steps.vars.outputs.build_id }}
           HARBOR_BUILDS_PROJECT: builds
+          ECR_PUSH: ${{ inputs.ecr_push }}
+          ECR_REGISTRY: ${{ inputs.ecr_registry }}
         run: |
           set -euo pipefail
 
@@ -372,6 +420,40 @@ jobs:
             HARBOR_REFS+=("${target}: ${subject}")
           done
 
+          # ----- ECR (opt-in): copy each target Harbor -> ECR by digest (PE-963) -----
+          # Before the build index, so the index never names a build that is
+          # missing from ECR. oras cp copies the image index with every manifest
+          # in it (attestations included) byte for byte: same digest on both hosts.
+          ECR_REFS=()
+          if [[ "${ECR_PUSH}" == "true" ]]; then
+            echo "===== ECR copy (${ECR_REGISTRY}) ====="
+            for target in "${TARGETS[@]}"; do
+              digest=$(jq -r --arg t "$target" '.[$t]."containerimage.digest" // empty' bake.json)
+              names=$(jq -r --arg t "$target" '(.[$t]."image.name" // "" | split(",") | map(gsub("^\\s+|\\s+$"; "")) | join(" "))' bake.json)
+              [[ -z "$digest" || -z "$names" ]] && continue
+              declare -A ecr_tags=()
+              for ref in $names; do
+                [[ "$ref" == "${HARBOR_HOST}/"* ]] || continue
+                path="${ref#"${HARBOR_HOST}"/}"; repo="${path%:*}"; tag="${path##*:}"
+                ecr_tags["$repo"]="${ecr_tags[$repo]:+${ecr_tags[$repo]},}${tag}"
+              done
+              for repo in "${!ecr_tags[@]}"; do
+                src="${HARBOR_HOST}/${repo}@${digest}"; dst="${ECR_REGISTRY}/${repo}:${ecr_tags[$repo]}"
+                echo "copy: ${src} -> ${dst}"
+                if ! oras cp "${src}" "${dst}"; then
+                  echo "::error::copy to ECR failed for ${dst}. A 'name unknown' / 'repository does not exist' means ${repo} is not registered in aws-config layers/ecr/main.tf (the push role cannot create repositories by design)."
+                  exit 1
+                fi
+                for tag in ${ecr_tags[$repo]//,/ }; do
+                  got="$(oras resolve "${ECR_REGISTRY}/${repo}:${tag}")"
+                  [[ "$got" == "$digest" ]] || { echo "::error::${ECR_REGISTRY}/${repo}:${tag} resolves to ${got}, expected ${digest}"; exit 1; }
+                done
+                ECR_REFS+=("${target}: ${ECR_REGISTRY}/${repo}@${digest}")
+              done
+              unset ecr_tags
+            done
+          fi
+
           # Build index as a tagged OCI artifact under the builds project - the
           # Path
           # contract: builds/<image_name>:<build_id> (no namespace) - matches
@@ -397,6 +479,11 @@ jobs:
             printf '%s\n' "${HARBOR_REFS[@]}"
             echo EOF
           } >> "$GITHUB_OUTPUT"
+          {
+            echo "ecr_refs<<EOF"
+            printf '%s\n' "${ECR_REFS[@]}"
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
 
       - name: Summary
         run: |
@@ -417,5 +504,13 @@ jobs:
             echo "### Harbor (metadata attached)" >> $GITHUB_STEP_SUMMARY
             echo '```' >> $GITHUB_STEP_SUMMARY
             echo "${{ steps.harbor.outputs.harbor_refs }}" >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+          fi
+
+          if [[ -n "${{ steps.harbor.outputs.ecr_refs }}" ]]; then
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### ECR (same digests)" >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            echo "${{ steps.harbor.outputs.ecr_refs }}" >> $GITHUB_STEP_SUMMARY
             echo '```' >> $GITHUB_STEP_SUMMARY
           fi
