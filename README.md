@@ -71,6 +71,38 @@ jobs:
 - `registry_prefix` - Registry path for images
 - `metadata_url` - URL to build index JSON
 
+#### Push to ECR as well (apps that deploy to EKS)
+
+The EKS clusters in Auckland cannot reach Harbor, so they pull from ECR (`523538245009.dkr.ecr.ap-southeast-6.amazonaws.com`). An app that deploys there sets `ecr_push: true`; everything else is unchanged. Harbor stays the source of truth and keeps the build index and metadata.
+
+```yaml
+jobs:
+  build:
+    uses: manaakiwhenua/github-workflows/.github/workflows/docker-build.yml@main
+    permissions:
+      id-token: write    # the job's OIDC token is exchanged for the ECR push role
+      contents: read
+    with:
+      harbor_username: robot$github-builder
+      runs_on: tak-k8s-ci
+      ecr_push: true
+    secrets:
+      HARBOR_TOKEN: ${{ secrets.HARBOR_TOKEN }}
+```
+
+Before the first build with it on:
+
+1. **Register the repositories** in `aws-config` (`layers/ecr/main.tf`, the `repositories` map), named exactly as in Harbor: `mwlr-private/<image_name>[/<target>]`. The push role cannot create repositories, so an unregistered name fails with `name unknown` at the copy step, on purpose.
+2. **Backfill the tags the app still deploys** with `bin/ecr-backfill.sh` from the `docker-build-pipe` repository (copies Harbor images to ECR by digest). Only builds after the opt-in land in ECR by themselves.
+
+With it on, the workflow assumes `mwlr-ecr-push` through GitHub's OIDC provider before the build (so a broken opt-in fails fast), and after the Harbor push copies each target to ECR by digest (`oras cp`) under the same `<project>/<repo>:<tag>` path, verifying the tag resolves to the same digest. This happens before the build index is pushed: a build index only ever names a build that is in both registries, and a failed copy fails the build. The image index is copied with every manifest in it (SBOM and provenance included), so a `tag@sha256` pin in k8s-apps-config works against either host.
+
+| Input | Default | Description |
+|-------|---------|-------------|
+| `ecr_push` | `false` | Also push every target to ECR. The calling job needs `permissions: id-token: write`. |
+| `ecr_registry` | `523538245009.dkr.ecr.ap-southeast-6.amazonaws.com` | ECR registry host. |
+| `ecr_role_arn` | `arn:aws:iam::523538245009:role/mwlr-ecr-push` | Role assumed with the job's OIDC token; trusts `repo:manaakiwhenua/*`. |
+
 ### k8s-promote.yml (Optional)
 
 Generates promotion information for manual PR-based deployments. Useful for prod environments.
